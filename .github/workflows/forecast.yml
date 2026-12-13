@@ -16,75 +16,54 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install deps
-        run: pip install "cdsapi>=0.7.7" xarray "netcdf4" numpy
-      - name: CDS config
-        env:
-          CDS_KEY: ${{ secrets.CDS_KEY }}
-        run: |
-          printf 'url: https://ewds.climate.copernicus.eu/api\nkey: %s\n' "$CDS_KEY" > "$HOME/.cdsapirc"
-      - name: Pull medium-range forecast for Budapest
+      # Open-Meteo Flood API serves GloFAS river discharge (same scale as the old
+      # cems-glofas-forecast feed) with daily ensemble percentiles, needs NO CDS key,
+      # and stays up when the Copernicus EWDS download service is down. Pure stdlib,
+      # so no pip install / cdsapi / xarray / netcdf4 and no CDS_KEY secret.
+      - name: Pull medium-range forecast for Budapest (Open-Meteo GloFAS)
         run: |
           python3 - <<'PY'
-          import os, json, zipfile, datetime
-          import numpy as np
-          import cdsapi, xarray as xr
-          CELL=[47.475, 19.075]
-          now=datetime.datetime.utcnow()
-          init=now - datetime.timedelta(days=1)
-          box=[round(CELL[0]+0.03,3), round(CELL[1]-0.03,3), round(CELL[0]-0.03,3), round(CELL[1]+0.03,3)]
-          leads=[str(h) for h in range(24, 721, 24)]
-          req={"system_version":["operational"],"hydrological_model":["lisflood"],
-               "product_type":["ensemble_perturbed_forecasts","control_forecast"],
-               "variable":["river_discharge_in_the_last_24_hours"],
-               "year":[str(init.year)],"month":["%02d"%init.month],"day":["%02d"%init.day],
-               "leadtime_hour":leads,"area":box,"data_format":"netcdf4","download_format":"unarchived"}
-          tgt="fc.nc"
-          cdsapi.Client().retrieve("cems-glofas-forecast", req, tgt)
-          if zipfile.is_zipfile(tgt):
-              with zipfile.ZipFile(tgt) as z:
-                  z.extractall("fx"); cand=[os.path.join("fx",n) for n in z.namelist() if n.endswith(".nc")]
-                  tgt=cand[0] if cand else tgt
-          ds=xr.open_dataset(tgt, engine="netcdf4")
-          da=ds["dis24"] if "dis24" in ds.data_vars else ds[sorted(ds.data_vars, key=lambda v:-len(ds[v].dims))[0]]
-          latd=[d for d in da.dims if "lat" in d.lower()]
-          lond=[d for d in da.dims if "lon" in d.lower()]
-          if latd and lond:
-              da=da.sel({latd[0]:CELL[0], lond[0]:CELL[1]}, method="nearest")
-          else:
-              for d in (latd+lond): da=da.isel({d:0})
-          import pandas as pd
-          print("DIMS", list(da.dims), "COORDS", list(ds.coords), flush=True)
-          dims=list(da.dims)
-          memn=[d for d in dims if any(k in d.lower() for k in ("number","realiz","ensemble","member"))]
-          rest=[d for d in dims if d not in memn]
-          leadn=max(rest, key=lambda d: da.sizes[d]) if rest else dims[-1]
-          arr=da.transpose(*[d for d in dims if d!=leadn], leadn).values
-          arr=arr.reshape(-1, arr.shape[-1]) if getattr(arr,"ndim",1)>1 else arr.reshape(1,-1)
-          lv=np.atleast_1d(ds[leadn].values if leadn in ds.coords else da[leadn].values)
-          ld=[]
-          for x in lv:
-              try: ld.append(pd.Timedelta(x).total_seconds()/86400.0); continue
-              except Exception: pass
-              try: ld.append(float((np.datetime64(x)-np.datetime64(init))/np.timedelta64(1,"D"))); continue
-              except Exception: pass
-              ld.append(float(x))
-          ld=np.array(ld, dtype=float)
-          if np.nanmax(ld)>60: ld=ld/24.0
-          if np.nanmax(ld)<2: ld=np.arange(len(ld),dtype=float)+1.0
-          print("LEADN", leadn, "ld", [round(float(v),2) for v in ld[:12]], "max", float(np.nanmax(ld)), flush=True)
-          out={"built":now.isoformat()+"Z","init_date":init.date().isoformat(),"gauge":"budapest","weekly":[]}
-          for w in range(1,6):
-              cols=np.where((ld>(w-1)*7)&(ld<=w*7))[0]
-              if cols.size==0: continue
-              b=arr[:,cols]
-              out["weekly"].append({"week":w,"horizon_days":w*7,"med_flow":round(float(np.nanmedian(b)),1),"p25":round(float(np.nanpercentile(b,25)),1),"p75":round(float(np.nanpercentile(b,75)),1)})
-          json.dump(out, open("budapest_mr.json","w"))
-          print("wrote", len(out["weekly"]), "weeks; init", init.date())
+          import json, datetime, urllib.request, statistics as st
+          LAT, LON = 47.525, 18.975   # Danube main-stem cell at Budapest (GloFAS scale)
+          now = datetime.datetime.utcnow()
+          url = ("https://flood-api.open-meteo.com/v1/flood"
+                 "?latitude=%.3f&longitude=%.3f"
+                 "&daily=river_discharge,river_discharge_median,river_discharge_p25,river_discharge_p75"
+                 "&forecast_days=35" % (LAT, LON))
+          req = urllib.request.Request(url, headers={"User-Agent": "ae-glofas/1.0"})
+          with urllib.request.urlopen(req, timeout=60) as r:
+              j = json.load(r)
+          d   = j.get("daily", {}) or {}
+          t   = d.get("time", []) or []
+          det = d.get("river_discharge") or []
+          med = d.get("river_discharge_median") or det
+          p25 = d.get("river_discharge_p25") or []
+          p75 = d.get("river_discharge_p75") or []
+          def wk(arr, days):
+              xs = [arr[i] for i in days if i < len(arr) and arr[i] is not None]
+              return round(st.median(xs), 1) if xs else None
+          out = {"built": now.isoformat() + "Z",
+                 "init_date": (t[0] if t else now.date().isoformat()),
+                 "gauge": "budapest", "source": "open-meteo-glofas", "weekly": []}
+          for w in range(1, 6):
+              days = list(range((w - 1) * 7, w * 7))
+              mv = wk(med, days)
+              if mv is None:
+                  continue
+              lo = wk(p25, days); hi = wk(p75, days)
+              if lo is None: lo = mv
+              if hi is None: hi = mv
+              out["weekly"].append({"week": w, "horizon_days": w * 7,
+                                    "med_flow": mv,
+                                    "p25": min(lo, mv), "p75": max(hi, mv)})
+          if not out["weekly"]:
+              raise SystemExit("Open-Meteo returned no usable discharge data")
+          json.dump(out, open("budapest_mr.json", "w"))
+          print("wrote", len(out["weekly"]), "weeks from Open-Meteo; init", out["init_date"])
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add budapest_mr.json || true
-          git commit -m "mr: budapest $(date -u +%Y-%m-%d)" || echo "no change"
+          git commit -m "mr: budapest $(date -u +%Y-%m-%d) (open-meteo)" || echo "no change"
           git pull --rebase --autostash || true
           git push || true
