@@ -33,16 +33,19 @@ jobs:
               html=get('https://www.danubeportal.com/en/waterLevel/details/HUBUD00001G001516465') or ''
               m=re.search(r'BUDAPEST</td>\s*<td>Duna</td>\s*<td>[^<]*</td>\s*<td>\d+</td>\s*<td>\d+</td>\s*<td>[^<]*</td>\s*<td>\s*(-?\d+)\s*</td>', html)
               return (int(m.group(1)), now.date().isoformat(), 'danubeportal') if m else None
-          # Observed stage, source 2: our own live Danube feed, only if the reading is under 36 hours old
-          def stage_feed():
+          # Observed stage, source 2: hydroinfo.hu (Hungarian hydrological service), today's morning reading,
+          # only if the table is under 2 days old. (Our own site feed is no use here: SiteGround blocks GitHub.)
+          def stage_hydroinfo():
               try:
-                  g=json.loads(get('https://amsterdamexperiences.nl/wp-json/ae/v1/danube') or '')['gauges']['budapest']
-                  seen=datetime.datetime.strptime(g['date'],'%d.%m.%YT%H:%M:%S%z')
-                  if now-seen > datetime.timedelta(hours=36):
-                      print('own feed reading is too old:', g['date']); return None
-                  return int(g['cm']), seen.date().isoformat(), 'ae-feed'
+                  html=get('https://www.hydroinfo.hu/tables/ENG/dunhid.html') or ''
+                  seen=datetime.datetime.strptime(re.search(r'Observed on:\s*(\d+ \w+ \d{4})', html).group(1),'%d %B %Y').date()
+                  row=next(r for r in re.split(r'(?i)<tr', html) if '442027' in r)
+                  c=[re.sub(r'<[^>]+>','',x).strip() for x in re.findall(r'(?is)<td[^>]*>(.*?)</td>', row)]
+                  if c[1]!='Budapest' or not 0 <= (now.date()-seen).days <= 2:
+                      print('hydroinfo row rejected:', seen, c); return None
+                  return int(c[5]), seen.isoformat(), 'hydroinfo'
               except Exception as e:
-                  print('own feed unusable: %r' % e); return None
+                  print('hydroinfo unusable: %r' % e); return None
           # Modelled flow for that same day (same Open-Meteo cell as the history in pairs.csv)
           def flow_on(day):
               try:
@@ -52,7 +55,7 @@ jobs:
               except Exception as e:
                   print('flow unusable: %r' % e); return None
           p='data/pairs.csv'; new=not os.path.exists(p)
-          stage=stage_portal() or stage_feed()
+          stage=stage_portal() or stage_hydroinfo()
           flow=flow_on(stage[1]) if stage else None
           have=set() if new else {r['date'] for r in csv.DictReader(open(p,newline='')) if r['gauge']=='budapest'}
           if stage is None or flow is None:
