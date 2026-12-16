@@ -14,6 +14,9 @@ on:
       gauges:
         description: "JSON array of gauges to pull"
         default: '["kaub","maxau","koln","basel","lobith","pfelling","kienstock","wildungsmauer","budapest","mohacs","giurgiu"]'
+      version:
+        description: "GloFAS version (use a separate output path for version_5_0)"
+        default: "version_4_0"
       outfile:
         description: "Output JSON path"
         default: "data/baseline.json"
@@ -45,6 +48,7 @@ jobs:
           YEARS: ${{ inputs.years }}
           PCTL: ${{ inputs.pctl }}
           CHUNK: ${{ inputs.chunk }}
+          SYSVER: ${{ inputs.version }}
         run: |
           cat > baseline_one.py <<'PYEOF'
           import cdsapi, os, json, zipfile, traceback
@@ -83,7 +87,7 @@ jobs:
               for fmt, ext in (("netcdf4", "nc"), ("grib2", "grib")):
                   try:
                       req = {
-                          "system_version":["version_4_0"], "hydrological_model":["lisflood"],
+                          "system_version":[os.environ.get("SYSVER", "version_4_0")],
                           "product_type":["consolidated"], "timespan":["time_mean"],
                           "variable":["average_river_discharge_in_the_last_24_hours"],
                           "year":[str(y) for y in yrs], "month":MONTHS, "day":DAYS,
