@@ -163,7 +163,10 @@ jobs:
                      round(cell_lat - 0.03, 3), round(cell_lon + 0.03, 3)]
               leads = [str(h) for h in range(168, 168 * OUTLOOK_WEEKS + 1, 168)]
               req = {
-                  "system_version": ["operational"], "hydrological_model": ["lisflood"],
+                  # v4.0 on purpose: data/baseline.json thresholds are built from v4.0.
+                  # Copernicus keeps v4.0 running for about 10 months after the v5.0 release
+                  # (9 Dec 2026). Moving to version_5_0 needs a baseline rebuild first.
+                  "system_version": ["version_4_0"], "hydrological_model": ["lisflood"],
                   "variable": ["river_discharge_in_the_last_24_hours"],
                   "year": [str(now.year)], "month": [f"{now.month:02d}"],
                   "leadtime_hour": leads, "area": box,
@@ -234,12 +237,14 @@ jobs:
                           out["horizon_weeks"] = HORIZON_WEEKS; out["outlook_weeks"] = OUTLOOK_WEEKS
                   except Exception as e:
                       print("existing feed unreadable, starting fresh", e, flush=True)
+              tried = failed = 0
               for name, g in gauges.items():
                   if only_set and name not in only_set:
                       continue
                   pv = out["gauges"].get(name)
                   if pv and pv.get("built_day") == today:
                       print(f"{name}: already built today, skip", flush=True); continue
+                  tried += 1
                   try:
                       thr = g["threshold"]; cell = g["cell"]
                       arr, lead_days, vm = seasonal_pull(cell[0], cell[1])
@@ -268,9 +273,14 @@ jobs:
                       print(f"{name}: cur={cur} wk={len(wk)} mo={len(mo)} analogs={len(ana)}"
                             + (" +heights" if r else ""), flush=True)
                   except Exception as e:
-                      print(f"{name} FAILED: {repr(e)[:200]}", flush=True)
+                      failed += 1
+                      print(f"{name} FAILED: {repr(e)[:800]}", flush=True)
               json.dump(out, open("glofas.json", "w"))
               print("done gauges:", list(out["gauges"].keys()), flush=True)
+              if failed:
+                  print(f"::warning::{failed} of {tried} gauges failed, their old values were kept", flush=True)
+              if tried and failed == tried:
+                  raise SystemExit("every gauge failed: glofas.json was not refreshed")
           
           if __name__ == "__main__":
               build()
@@ -284,4 +294,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add glofas.json
           git commit -m "glofas feed $(date -u +%Y-%m-%dT%H:%MZ)" || echo "no change"
+          git pull --rebase --autostash
           git push
