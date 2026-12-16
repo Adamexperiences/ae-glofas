@@ -166,7 +166,7 @@ jobs:
                   # v4.0 on purpose: data/baseline.json thresholds are built from v4.0.
                   # Copernicus keeps v4.0 running for about 10 months after the v5.0 release
                   # (9 Dec 2026). Moving to version_5_0 needs a baseline rebuild first.
-                  "system_version": ["version_4_0"], "hydrological_model": ["lisflood"],
+                  "system_version": ["version_4_0"],
                   "timespan": ["time_mean"], "variable": ["average_river_discharge_in_the_last_24_hours"],
                   "year": [str(now.year)], "month": [f"{now.month:02d}"],
                   "leadtime_hour": leads, "area": box,
