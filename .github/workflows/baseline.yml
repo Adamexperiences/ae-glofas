@@ -31,6 +31,7 @@ jobs:
         gauge: ${{ fromJSON(inputs.gauges) }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    continue-on-error: true   # missing gauges are retried, no failure email needed
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -87,7 +88,7 @@ jobs:
               for fmt, ext in (("netcdf4", "nc"), ("grib2", "grib")):
                   try:
                       req = {
-                          "system_version":[os.environ.get("SYSVER", "version_4_0")],
+                          "system_version":[os.environ.get("SYSVER", "version_4_0")], "hydrological_model":["lisflood"],
                           "product_type":["consolidated"], "timespan":["time_mean"],
                           "variable":["average_river_discharge_in_the_last_24_hours"],
                           "year":[str(y) for y in yrs], "month":MONTHS, "day":DAYS,
