@@ -18,6 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -36,7 +38,9 @@ jobs:
           # GloFAS daily feed: reads data/baseline.json, pulls the seasonal ensemble per gauge,
           # and writes glofas.json (sail odds, predicted flow, analog years, monthly climatology,
           # and optional predicted heights when data/ratings.json is present).
-          import os, json, zipfile, datetime, math, subprocess
+          import os, sys, json, zipfile, datetime, math, subprocess
+          sys.path.insert(0, "scripts")
+          import redate
           import numpy as np
           
           HORIZON_WEEKS = int(os.environ.get("HORIZON_WEEKS", "8"))   # glasses go to 8 weeks
@@ -194,7 +198,7 @@ jobs:
               if lead_hours.max() < 24:  # already in days/steps; fall back to index*24
                   lead_hours = (np.arange(arr.shape[1]) + 1) * 24.0
               lead_days = lead_hours / 24.0
-              ref = now.date()
+              ref = now.date().replace(day=1)  # the seasonal forecast starts on the 1st of the month
               valid_months = np.array([(ref + datetime.timedelta(days=int(d))).month for d in lead_days])
               return arr, lead_days, valid_months
           
@@ -202,7 +206,7 @@ jobs:
           def git_commit(msg):
               """Commit + push glofas.json now, so a 6h-timeout run keeps every finished gauge."""
               try:
-                  subprocess.run(["git", "add", "glofas.json"], check=True)
+                  subprocess.run(["git", "add", "glofas.json", "data/outlook.json"], check=True)
                   r = subprocess.run(["git", "commit", "-m", msg], capture_output=True, text=True)
                   if r.returncode != 0:
                       print("  commit:", (r.stdout + r.stderr).strip()[:120], flush=True)
@@ -251,7 +255,9 @@ jobs:
                       wk = weekly_odds(arr, lead_days, thr)
                       mo = monthly_odds(arr, vm, thr, g.get("monthly_climatology", []))
                       series = g.get("series", {})
-                      cur = round(float(np.nanmedian(arr[:, :1])), 1) if arr.shape[1] else None
+                      el = datetime.datetime.utcnow().day - 1   # days since the forecast start
+                      nx = int(np.argmax(lead_days > el))        # first column still ahead of today
+                      cur = round(float(np.nanmedian(arr[:, nx])), 1) if arr.shape[1] else None
                       for w in wk:
                           w["pct_vs_normal"] = pctile_of(w["med_flow"], series.get("flow", []))
                       ana = analog_years(series.get("dates", []), series.get("flow", []), cur or thr, today_md, thr)
@@ -266,6 +272,16 @@ jobs:
                                                 "predicted": w["horizon_days"] > 14}
                                                for w in wk if w["week"] <= HORIZON_WEEKS]
                           rec["rating"] = r.get("method")
+                      # keep every forecast week with its real date, then label weeks from today
+                      start = datetime.datetime.utcnow().date().replace(day=1)
+                      src = {"start": start.isoformat(), "weeks": [
+                          {"date": (start + datetime.timedelta(days=w["horizon_days"])).isoformat(),
+                           **{k: v for k, v in w.items() if k not in ("week", "horizon_days")}} for w in wk]}
+                      if not redate.redate(rec, src, r, datetime.datetime.utcnow().date()):
+                          raise RuntimeError("forecast does not cover the coming weeks")
+                      outlook = redate.load(redate.OUTLOOK, {})
+                      outlook[name] = src
+                      json.dump(outlook, open(redate.OUTLOOK, "w"))
                       out["gauges"][name] = rec
                       out["built"] = datetime.datetime.utcnow().isoformat() + "Z"
                       json.dump(out, open("glofas.json", "w"))
@@ -292,7 +308,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add glofas.json
+          git add glofas.json data/outlook.json
           git commit -m "glofas feed $(date -u +%Y-%m-%dT%H:%MZ)" || echo "no change"
           git pull --rebase --autostash
           git push
