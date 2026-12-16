@@ -16,23 +16,56 @@ jobs:
       - name: Append daily Budapest (GloFAS flow, observed stage) pair
         run: |
           python3 - <<'PY'
-          import json, urllib.request, datetime, os, csv, re
+          import json, urllib.request, datetime, os, csv, re, time
           UA={'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
-          def get(u):
-              return urllib.request.urlopen(urllib.request.Request(u,headers=UA),timeout=60).read().decode('utf-8','replace')
-          gl=json.loads(get('https://raw.githubusercontent.com/Adamexperiences/ae-glofas/main/glofas.json'))
-          flow=gl.get('gauges',{}).get('budapest',{}).get('current_flow')
-          html=get('https://www.danubeportal.com/en/waterLevel/details/HUBUD00001G001516465')
-          m=re.search(r'BUDAPEST</td>\s*<td>Duna</td>\s*<td>[^<]*</td>\s*<td>\d+</td>\s*<td>\d+</td>\s*<td>[^<]*</td>\s*<td>\s*(-?\d+)\s*</td>', html)
-          cm=int(m.group(1)) if m else None
-          t=datetime.date.today().isoformat(); p='data/pairs.csv'; new=not os.path.exists(p)
-          if flow is not None and cm is not None:
-              f=open(p,'a',newline=''); w=csv.writer(f)
-              if new: w.writerow(['date','gauge','glofas_flow_m3s','obs_stage_cm','source'])
-              w.writerow([t,'budapest',flow,cm,'danubeportal']); f.close()
-              print('logged budapest flow=%s cm=%s' % (flow, cm))
+          PAUSE=int(os.environ.get('RETRY_PAUSE','20'))
+          def get(u, tries=3):
+              for i in range(tries):
+                  try:
+                      return urllib.request.urlopen(urllib.request.Request(u,headers=UA),timeout=60).read().decode('utf-8','replace')
+                  except Exception as e:
+                      print('attempt %d/%d failed for %s: %r' % (i+1, tries, u, e), flush=True)
+                      if i+1 < tries: time.sleep(PAUSE)
+              return None
+          now=datetime.datetime.now(datetime.timezone.utc)
+          # Observed stage, source 1: danubeportal.com
+          def stage_portal():
+              html=get('https://www.danubeportal.com/en/waterLevel/details/HUBUD00001G001516465') or ''
+              m=re.search(r'BUDAPEST</td>\s*<td>Duna</td>\s*<td>[^<]*</td>\s*<td>\d+</td>\s*<td>\d+</td>\s*<td>[^<]*</td>\s*<td>\s*(-?\d+)\s*</td>', html)
+              return (int(m.group(1)), now.date().isoformat(), 'danubeportal') if m else None
+          # Observed stage, source 2: our own live Danube feed, only if the reading is under 36 hours old
+          def stage_feed():
+              try:
+                  g=json.loads(get('https://amsterdamexperiences.nl/wp-json/ae/v1/danube') or '')['gauges']['budapest']
+                  seen=datetime.datetime.strptime(g['date'],'%d.%m.%YT%H:%M:%S%z')
+                  if now-seen > datetime.timedelta(hours=36):
+                      print('own feed reading is too old:', g['date']); return None
+                  return int(g['cm']), seen.date().isoformat(), 'ae-feed'
+              except Exception as e:
+                  print('own feed unusable: %r' % e); return None
+          # Modelled flow for that same day (same Open-Meteo cell as the history in pairs.csv)
+          def flow_on(day):
+              try:
+                  d=json.loads(get('https://flood-api.open-meteo.com/v1/flood?latitude=47.525&longitude=18.975&daily=river_discharge&start_date=%s&end_date=%s' % (day, day)) or '')
+                  v=d['daily']['river_discharge'][0]
+                  return None if v is None else round(float(v),1)
+              except Exception as e:
+                  print('flow unusable: %r' % e); return None
+          p='data/pairs.csv'; new=not os.path.exists(p)
+          stage=stage_portal() or stage_feed()
+          flow=flow_on(stage[1]) if stage else None
+          have=set() if new else {r['date'] for r in csv.DictReader(open(p,newline='')) if r['gauge']=='budapest'}
+          if stage is None or flow is None:
+              print('::warning::No Budapest pair logged today: stage=%s flow=%s' % (stage, flow))
+          elif stage[1] in have:
+              print('already logged', stage[1])
           else:
-              print('skip: flow=%s cm=%s' % (flow, cm))
+              cm,day,src=stage
+              with open(p,'a',newline='') as f:
+                  w=csv.writer(f,lineterminator='\n' if not new and b'\r\n' not in open(p,'rb').read() else '\r\n')
+                  if new: w.writerow(['date','gauge','glofas_flow_m3s','obs_stage_cm','source'])
+                  w.writerow([day,'budapest',flow,cm,src])
+              print('logged %s budapest flow=%s cm=%s from %s' % (day, flow, cm, src))
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
